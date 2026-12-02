@@ -1,102 +1,117 @@
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdio.h>
+#include <string.h>
 #include "pico/stdlib.h"
 #include "hardware/uart.h"
 #include "hardware/gpio.h"
 #include "tusb.h"
 
-/* Pico 2 W -> Unit CAM: GP0 TX->G3 RXD0, GP1 RX<-G1 TXD0,
-   GP2->EN, GP3->GPIO0. Control pins are LOW-or-high-Z only. */
+/*
+ * UART SELF-TEST firmware for Raspberry Pi Pico 2 W.
+ *
+ * Required bench wiring:
+ *   GP0 (UART0 TX) --- jumper --- GP1 (UART0 RX)
+ * Unit CAM must be disconnected from GP0/GP1 during this test.
+ *
+ * USB CDC prints the result. UART0 is fixed at 115200 8N1.
+ * GP2 (EN) and GP3 (GPIO0) are released high-impedance for safety.
+ */
 
-#define ESP_UART uart0
-#define ESP_UART_TX 0
-#define ESP_UART_RX 1
-#define ESP_EN 2
-#define ESP_GPIO0 3
-#define DEFAULT_BAUD 115200
-#define BRIDGE_CHUNK 64
+#define TEST_UART uart0
+#define TEST_TX_PIN 0
+#define TEST_RX_PIN 1
+#define ESP_EN_PIN 2
+#define ESP_GPIO0_PIN 3
+#define TEST_BAUD 115200
+#define TEST_LEN 16
 
-static void release_line(uint pin) {
+static void release_pin(uint pin) {
     gpio_put(pin, 0);
     gpio_set_dir(pin, GPIO_IN);
     gpio_disable_pulls(pin);
 }
 
-static void pull_line_low(uint pin) {
-    gpio_put(pin, 0);
-    gpio_set_dir(pin, GPIO_OUT);
-}
-
-static void init_control_lines(void) {
-    gpio_init(ESP_EN);
-    gpio_init(ESP_GPIO0);
-    release_line(ESP_EN);
-    release_line(ESP_GPIO0);
-}
-
-/* Preliminary manual mapping; full esptool auto-reset still needs validation. */
 void tud_cdc_line_state_cb(uint8_t instance, bool dtr, bool rts) {
     (void)instance;
-    if (dtr) pull_line_low(ESP_GPIO0);
-    else     release_line(ESP_GPIO0);
-    if (rts) pull_line_low(ESP_EN);
-    else     release_line(ESP_EN);
+    (void)dtr;
+    (void)rts;
+    /* Diagnostic build never toggles EN or GPIO0. */
 }
 
-void tud_cdc_line_coding_cb(uint8_t instance, cdc_line_coding_t const *coding) {
-    (void)instance;
-    if (coding->bit_rate >= 1200 && coding->bit_rate <= 2000000) {
-        uart_set_baudrate(ESP_UART, coding->bit_rate);
+static void usb_print(const char *s) {
+    if (!tud_ready()) return;
+    uint32_t len = (uint32_t)strlen(s);
+    while (len) {
+        tud_task();
+        uint32_t room = tud_cdc_write_available();
+        if (!room) continue;
+        uint32_t n = len < room ? len : room;
+        uint32_t written = tud_cdc_write((const uint8_t *)s, n);
+        s += written;
+        len -= written;
+        tud_cdc_write_flush();
     }
 }
 
+static void run_test(void) {
+    uint8_t tx[TEST_LEN];
+    uint8_t rx[TEST_LEN];
+    for (unsigned i = 0; i < TEST_LEN; ++i) tx[i] = 0x55;
+
+    while (uart_is_readable(TEST_UART)) (void)uart_getc(TEST_UART);
+    uart_write_blocking(TEST_UART, tx, TEST_LEN);
+
+    absolute_time_t deadline = make_timeout_time_ms(100);
+    unsigned count = 0;
+    while (!time_reached(deadline) && count < TEST_LEN) {
+        while (uart_is_readable(TEST_UART) && count < TEST_LEN) {
+            rx[count++] = (uint8_t)uart_getc(TEST_UART);
+        }
+        tight_loop_contents();
+    }
+
+    char line[256];
+    unsigned pos = 0;
+    bool pass = count == TEST_LEN;
+    for (unsigned i = 0; i < count; ++i) {
+        if (rx[i] != 0x55) pass = false;
+    }
+
+    pos += (unsigned)snprintf(line + pos, sizeof(line) - pos,
+        "\r\nUART0 LOOPBACK: %s\r\nTX=%u bytes, RX=%u bytes\r\nRX:",
+        pass ? "PASS" : "FAIL", TEST_LEN, count);
+
+    for (unsigned i = 0; i < count && pos + 5 < sizeof(line); ++i) {
+        pos += (unsigned)snprintf(line + pos, sizeof(line) - pos,
+            "%s%02X", i ? " " : " ", rx[i]);
+    }
+    pos += (unsigned)snprintf(line + pos, sizeof(line) - pos, "\r\n");
+    usb_print(line);
+}
+
 int main(void) {
-    init_control_lines();
+    gpio_init(ESP_EN_PIN);
+    gpio_init(ESP_GPIO0_PIN);
+    release_pin(ESP_EN_PIN);
+    release_pin(ESP_GPIO0_PIN);
 
-    uart_init(ESP_UART, DEFAULT_BAUD);
-    gpio_set_function(ESP_UART_TX, GPIO_FUNC_UART);
-    gpio_set_function(ESP_UART_RX, GPIO_FUNC_UART);
-    uart_set_format(ESP_UART, 8, 1, UART_PARITY_NONE);
-    uart_set_fifo_enabled(ESP_UART, true);
-
-    while (uart_is_readable(ESP_UART)) (void)uart_getc(ESP_UART);
+    uart_init(TEST_UART, TEST_BAUD);
+    gpio_set_function(TEST_TX_PIN, GPIO_FUNC_UART);
+    gpio_set_function(TEST_RX_PIN, GPIO_FUNC_UART);
+    uart_set_format(TEST_UART, 8, 1, UART_PARITY_NONE);
+    uart_set_fifo_enabled(TEST_UART, true);
 
     tusb_init();
 
-    uint8_t usb_to_uart[BRIDGE_CHUNK];
-    uint8_t uart_to_usb[BRIDGE_CHUNK];
-
     while (true) {
         tud_task();
-
-        /* Host USB CDC -> ESP UART */
-        while (tud_cdc_available()) {
-            uint32_t n = tud_cdc_read(usb_to_uart, sizeof(usb_to_uart));
-            if (n) uart_write_blocking(ESP_UART, usb_to_uart, n);
-        }
-
-        /*
-         * ESP UART -> host USB CDC.
-         * Use USB configured state, NOT tud_cdc_connected(): the latter follows
-         * the host DTR state, which is also assigned to ESP GPIO0/BOOT.
-         * Do not consume UART bytes until CDC TX has sufficient room.
-         */
         if (tud_ready()) {
-            uint32_t room = tud_cdc_write_available();
-            if (room > sizeof(uart_to_usb)) room = sizeof(uart_to_usb);
-
-            uint32_t count = 0;
-            while (count < room && uart_is_readable(ESP_UART)) {
-                uart_to_usb[count++] = (uint8_t)uart_getc(ESP_UART);
-            }
-
-            if (count) {
-                uint32_t written = tud_cdc_write(uart_to_usb, count);
-                (void)written; /* count was bounded by write_available */
-                tud_cdc_write_flush();
-            }
+            usb_print("\r\nPico 2 W UART diagnostic ready. GP0-TX must be jumpered to GP1-RX.\r\n");
+            run_test();
+            sleep_ms(2000);
         } else {
-            while (uart_is_readable(ESP_UART)) (void)uart_getc(ESP_UART);
+            sleep_ms(10);
         }
     }
 }
