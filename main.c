@@ -26,7 +26,6 @@
 
 static uint32_t current_baud = DEFAULT_BAUD;
 
-/* Open-drain emulation: assert LOW or release to high impedance. */
 static void release_line(uint pin) {
     gpio_set_dir(pin, GPIO_IN);
     gpio_disable_pulls(pin);
@@ -45,15 +44,13 @@ static void init_control_lines(void) {
 }
 
 /*
- * Initial DTR/RTS mapping for bench validation only:
+ * Preliminary direct open-drain-emulated mapping:
  * DTR asserted -> GPIO0 LOW
  * RTS asserted -> EN LOW
- *
- * Host/esptool polarity and reset sequencing must be verified on hardware.
+ * This is not yet validated as a complete esptool auto-reset sequence.
  */
 void tud_cdc_line_state_cb(uint8_t instance, bool dtr, bool rts) {
     (void)instance;
-
     if (dtr) pull_line_low(ESP_GPIO0);
     else     release_line(ESP_GPIO0);
 
@@ -61,7 +58,6 @@ void tud_cdc_line_state_cb(uint8_t instance, bool dtr, bool rts) {
     else     release_line(ESP_EN);
 }
 
-/* Honor baud rate selected by the USB serial host. */
 void tud_cdc_line_coding_cb(uint8_t instance, cdc_line_coding_t const *coding) {
     (void)instance;
     if (coding->bit_rate >= 1200 && coding->bit_rate <= 2000000) {
@@ -71,7 +67,6 @@ void tud_cdc_line_coding_cb(uint8_t instance, cdc_line_coding_t const *coding) {
 }
 
 int main(void) {
-    /* Release ESP control lines immediately at startup. */
     init_control_lines();
 
     uart_init(ESP_UART, DEFAULT_BAUD);
@@ -82,26 +77,30 @@ int main(void) {
 
     tusb_init();
 
-    uint8_t buffer[128];
+    uint8_t usb_to_uart[128];
+    uint8_t uart_to_usb[128];
 
     while (true) {
         tud_task();
 
         /* USB CDC -> ESP32 UART */
         while (tud_cdc_available()) {
-            uint32_t n = tud_cdc_read(buffer, sizeof(buffer));
+            uint32_t n = tud_cdc_read(usb_to_uart, sizeof(usb_to_uart));
             if (n) {
-                uart_write_blocking(ESP_UART, buffer, n);
+                uart_write_blocking(ESP_UART, usb_to_uart, n);
             }
         }
 
-        /* ESP32 UART -> USB CDC */
+        /* ESP32 UART -> USB CDC.
+           Do not gate this on DTR: DTR is also used to control ESP32 GPIO0.
+           Requiring DTR would suppress boot logs in normal-boot mode. */
         uint32_t count = 0;
-        while (count < sizeof(buffer) && uart_is_readable(ESP_UART)) {
-            buffer[count++] = (uint8_t)uart_getc(ESP_UART);
+        while (count < sizeof(uart_to_usb) && uart_is_readable(ESP_UART)) {
+            uart_to_usb[count++] = (uint8_t)uart_getc(ESP_UART);
         }
-        if (count && tud_cdc_connected()) {
-            uint32_t written = tud_cdc_write(buffer, count);
+
+        if (count && tud_ready() && tud_cdc_write_available()) {
+            uint32_t written = tud_cdc_write(uart_to_usb, count);
             (void)written;
             tud_cdc_write_flush();
         }
