@@ -1,147 +1,104 @@
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdio.h>
+#include <string.h>
 #include "pico/stdlib.h"
 #include "hardware/uart.h"
 #include "hardware/gpio.h"
 #include "tusb.h"
 
-/* Pico 2 W USB CDC <-> ESP32 UART bridge.
- * GP0 UART0 TX -> Unit CAM G3/U0RXD; GP1 UART0 RX <- G1/U0TXD
- * GP2 -> EN; GP3 -> GPIO0/BOOT. Control outputs are LOW or high-Z only.
- * Unit CAM uses separate regulated 5V; grounds are common.
+/*
+ * UART TX electrical test for Pico 2 W.
+ * GP0 = UART0 TX. GP1 is not used.
+ * GP2 (EN) and GP3 (GPIO0) remain high-impedance.
+ *
+ * It alternates UART bytes 0x00 and 0xFF in long bursts.
+ * A multimeter on DC volts should show a low average during 0x00
+ * and a high average during 0xFF. This is only a coarse activity check,
+ * not a substitute for an oscilloscope or logic analyzer.
+ *
+ * IMPORTANT: Disconnect Unit CAM power AND disconnect GP0-to-CAM-G3
+ * before running the standalone TX test to avoid back-powering the target.
  */
-#define ESP_UART uart0
-#define UART_TX_PIN 0
-#define UART_RX_PIN 1
+
+#define TEST_UART uart0
+#define TX_PIN 0
+#define RX_PIN 1
 #define EN_PIN 2
 #define BOOT_PIN 3
-#define DEFAULT_BAUD 115200
-#define RB_SIZE 1024u
-#define RB_MASK (RB_SIZE - 1u)
+#define TEST_BAUD 115200
+#define BURST_MS 1500
+#define BURST_BYTES 12000
 
-#if (RB_SIZE & (RB_SIZE - 1u)) != 0
-#error "RB_SIZE must be a power of two"
-#endif
-
-typedef struct {
-    uint8_t data[RB_SIZE];
-    volatile uint32_t head;
-    volatile uint32_t tail;
-} ring_t;
-
-static ring_t usb_to_uart;
-static ring_t uart_to_usb;
-
-static inline uint32_t rb_count(const ring_t *r) { return r->head - r->tail; }
-static inline uint32_t rb_space(const ring_t *r) { return RB_SIZE - rb_count(r); }
-
-static uint32_t rb_write(ring_t *r, const uint8_t *src, uint32_t n) {
-    uint32_t space = rb_space(r);
-    if (n > space) n = space;
-    for (uint32_t i = 0; i < n; ++i) {
-        r->data[r->head & RB_MASK] = src[i];
-        r->head++;
-    }
-    return n;
-}
-
-static uint32_t rb_peek(const ring_t *r, uint8_t *dst, uint32_t n) {
-    uint32_t count = rb_count(r);
-    if (n > count) n = count;
-    for (uint32_t i = 0; i < n; ++i) dst[i] = r->data[(r->tail + i) & RB_MASK];
-    return n;
-}
-
-static void rb_consume(ring_t *r, uint32_t n) {
-    uint32_t count = rb_count(r);
-    if (n > count) n = count;
-    r->tail += n;
-}
-
-/* Open-drain emulation: pull LOW or release to high impedance. Never drive HIGH. */
-static void release_line(uint pin) {
+static void release_pin(uint pin) {
     gpio_put(pin, 0);
     gpio_set_dir(pin, GPIO_IN);
     gpio_disable_pulls(pin);
 }
-static void pull_line_low(uint pin) {
-    gpio_put(pin, 0);
-    gpio_set_dir(pin, GPIO_OUT);
-}
-static void init_control_lines(void) {
-    gpio_init(EN_PIN);
-    gpio_init(BOOT_PIN);
-    release_line(EN_PIN);
-    release_line(BOOT_PIN);
-}
 
-/* Bench-tested manual mapping; full esptool auto-reset sequencing remains unvalidated. */
 void tud_cdc_line_state_cb(uint8_t instance, bool dtr, bool rts) {
     (void)instance;
-    if (dtr) pull_line_low(BOOT_PIN); else release_line(BOOT_PIN);
-    if (rts) pull_line_low(EN_PIN);   else release_line(EN_PIN);
+    (void)dtr;
+    (void)rts;
+    /* Test firmware does not operate EN or BOOT. */
 }
 
-void tud_cdc_line_coding_cb(uint8_t instance, cdc_line_coding_t const *coding) {
-    (void)instance;
-    if (coding->bit_rate >= 1200 && coding->bit_rate <= 2000000)
-        uart_set_baudrate(ESP_UART, coding->bit_rate);
+static void usb_write_text(const char *s) {
+    uint32_t left = (uint32_t)strlen(s);
+    while (left && tud_ready()) {
+        tud_task();
+        uint32_t room = tud_cdc_write_available();
+        if (!room) continue;
+        uint32_t n = left < room ? left : room;
+        uint32_t sent = tud_cdc_write((const uint8_t *)s, n);
+        s += sent;
+        left -= sent;
+        tud_cdc_write_flush();
+    }
+}
+
+static void send_pattern(uint8_t value) {
+    uint8_t block[64];
+    memset(block, value, sizeof(block));
+    absolute_time_t deadline = make_timeout_time_ms(BURST_MS);
+    while (!time_reached(deadline)) {
+        uart_write_blocking(TEST_UART, block, sizeof(block));
+        tud_task();
+    }
+    uart_tx_wait_blocking(TEST_UART);
 }
 
 int main(void) {
-    init_control_lines();
-    uart_init(ESP_UART, DEFAULT_BAUD);
-    gpio_set_function(UART_TX_PIN, GPIO_FUNC_UART);
-    gpio_set_function(UART_RX_PIN, GPIO_FUNC_UART);
-    uart_set_format(ESP_UART, 8, 1, UART_PARITY_NONE);
-    uart_set_fifo_enabled(ESP_UART, true);
-    while (uart_is_readable(ESP_UART)) (void)uart_getc(ESP_UART);
+    gpio_init(EN_PIN);
+    gpio_init(BOOT_PIN);
+    release_pin(EN_PIN);
+    release_pin(BOOT_PIN);
+
+    uart_init(TEST_UART, TEST_BAUD);
+    gpio_set_function(TX_PIN, GPIO_FUNC_UART);
+    gpio_set_function(RX_PIN, GPIO_FUNC_UART);
+    uart_set_format(TEST_UART, 8, 1, UART_PARITY_NONE);
+    uart_set_fifo_enabled(TEST_UART, true);
 
     tusb_init();
-    uint8_t temp[128];
 
     while (true) {
         tud_task();
-
-        /* USB CDC -> ring -> UART. Do not gate data on DTR. */
-        if (tud_ready()) {
-            uint32_t avail = tud_cdc_available();
-            uint32_t space = rb_space(&usb_to_uart);
-            if (avail > sizeof(temp)) avail = sizeof(temp);
-            if (avail > space) avail = space;
-            if (avail) {
-                uint32_t n = tud_cdc_read(temp, avail);
-                rb_write(&usb_to_uart, temp, n);
-            }
+        if (!tud_ready()) {
+            sleep_ms(10);
+            continue;
         }
 
-        while (rb_count(&usb_to_uart) && uart_is_writable(ESP_UART)) {
-            uint8_t b;
-            rb_peek(&usb_to_uart, &b, 1);
-            rb_consume(&usb_to_uart, 1);
-            uart_putc_raw(ESP_UART, b);
-        }
+        usb_write_text("\r\nUART TX VOLTAGE TEST READY\r\n"
+                       "GP0 TX: alternating 0x00 and 0xFF bursts at 115200 8N1.\r\n"
+                       "Meter GP0-to-GND. Expect LOW average then HIGH average.\r\n");
 
-        /* UART -> ring. Stop reading hardware FIFO when ring is full. */
-        uint32_t rx_space = rb_space(&uart_to_usb);
-        while (rx_space && uart_is_readable(ESP_UART)) {
-            uint8_t b = (uint8_t)uart_getc(ESP_UART);
-            rb_write(&uart_to_usb, &b, 1);
-            --rx_space;
-        }
+        usb_write_text("PHASE 1: sending 0x00 for 1.5 s; meter should read low average.\r\n");
+        send_pattern(0x00);
+        sleep_ms(300);
 
-        /* Ring -> USB. Only consume bytes actually accepted by TinyUSB. */
-        if (tud_ready() && rb_count(&uart_to_usb)) {
-            uint32_t room = tud_cdc_write_available();
-            uint32_t count = rb_count(&uart_to_usb);
-            if (count > room) count = room;
-            if (count > sizeof(temp)) count = sizeof(temp);
-            if (count) {
-                rb_peek(&uart_to_usb, temp, count);
-                uint32_t written = tud_cdc_write(temp, count);
-                rb_consume(&uart_to_usb, written);
-                if (written) tud_cdc_write_flush();
-            }
-        }
+        usb_write_text("PHASE 2: sending 0xFF for 1.5 s; meter should read high average.\r\n");
+        send_pattern(0xFF);
+        sleep_ms(300);
     }
 }
